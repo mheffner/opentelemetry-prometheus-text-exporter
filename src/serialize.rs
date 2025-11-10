@@ -22,7 +22,9 @@
 //! - Instrumentation scope information is added as `otel_scope_*` labels
 
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 
 use opentelemetry::KeyValue;
@@ -283,9 +285,25 @@ impl PrometheusSerializer {
         scope_metrics: &opentelemetry_sdk::metrics::data::ScopeMetrics,
         writer: &mut W,
     ) -> std::io::Result<()> {
-        for data_point in gauge.data_points() {
+        // Collect data points with sorted attributes
+        let mut data_points_with_attrs: Vec<_> = gauge
+            .data_points()
+            .map(|dp| {
+                let sorted_attrs = sorted_attributes(dp.attributes());
+                (dp, sorted_attrs)
+            })
+            .collect();
+
+        // Sort by hash for deterministic output order
+        data_points_with_attrs.sort_by_key(|(_, sorted_attrs)| sorted_attrs.hash);
+
+        for (data_point, sorted_attrs) in data_points_with_attrs {
             write!(writer, "{name}")?;
-            self.write_metric_labels(data_point.attributes(), scope_metrics, writer)?;
+            self.write_metric_labels(
+                sorted_attrs.attributes.iter().copied(),
+                scope_metrics,
+                writer,
+            )?;
             write!(writer, " ")?;
             data_point.value().serialize(writer)?;
             writeln!(writer)?;
@@ -572,11 +590,75 @@ impl<'a, W: Write> LabelWriter<'a, W> {
     }
 }
 
+/// Container for sorted attributes with a precomputed hash
+#[derive(Debug, Clone)]
+pub(crate) struct SortedAttributes<'a> {
+    /// Attributes sorted by key
+    pub attributes: Vec<&'a KeyValue>,
+    /// Stable hash computed from the sorted attributes
+    pub hash: u64,
+}
+
+/// Sorts attributes by key and computes a stable hash
+///
+/// The hash is computed by hashing each key and value in sorted order,
+/// ensuring that the same set of attributes always produces the same hash.
+///
+/// # Arguments
+///
+/// * `attributes` - Iterator of KeyValue references to sort and hash
+///
+/// # Returns
+///
+/// A `SortedAttributes` struct containing the sorted vector and hash
+pub(crate) fn sorted_attributes<'a>(
+    attributes: impl Iterator<Item = &'a KeyValue>,
+) -> SortedAttributes<'a> {
+    let mut attrs: Vec<_> = attributes.collect();
+    attrs.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+
+    // Compute stable hash from sorted attributes
+    let mut hasher = DefaultHasher::new();
+    for attr in &attrs {
+        attr.key.as_str().hash(&mut hasher);
+        // Hash the value by converting it to a string representation
+        // This ensures stable hashing across all Value types
+        format!("{}", attr.value).hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+
+    SortedAttributes {
+        attributes: attrs,
+        hash,
+    }
+}
+
 fn write_attributes_as_labels<'a, W: Write>(
     attributes: impl Iterator<Item = &'a KeyValue>,
     label_writer: &mut LabelWriter<W>,
 ) -> std::io::Result<()> {
-    for attr in attributes {
+    let mut attrs: Vec<_> = attributes.collect();
+    attrs.sort_by(|a, b| {
+        // only care about key name
+        a.key.as_str().cmp(b.key.as_str())
+        // {
+        //     Ordering::Less => Ordering::Less,
+        //     Ordering::Greater => Ordering::Greater,
+        //     Ordering::Equal => {
+        //         if let opentelemetry::Value::String(a_value) = &a.value {
+        //             if let opentelemetry::Value::String(b_value) = &b.value {
+        //                 a_value.as_str().cmp(b_value.as_str())
+        //             } else {
+        //                 Ordering::Less // TODO
+        //             }
+        //         } else {
+        //             Ordering::Less // TODO
+        //         }
+        //     },
+        // }
+    });
+
+    for attr in attrs {
         // This avoids allocating for small attribute values
         let mut value_buf = SmartString::<smartstring::LazyCompact>::new();
         let sanitized_key = sanitize_name(attr.key.as_str());
@@ -861,5 +943,79 @@ mod tests {
         };
         let serializer = PrometheusSerializer::with_config(config);
         assert!(serializer.config.without_counter_suffixes);
+    }
+
+    #[test]
+    fn test_sorted_attributes() {
+        // Create test attributes in random order
+        let attrs = [
+            KeyValue::new("zebra", "value1"),
+            KeyValue::new("alpha", "value2"),
+            KeyValue::new("beta", "value3"),
+        ];
+
+        let sorted = sorted_attributes(attrs.iter());
+
+        // Verify attributes are sorted by key
+        assert_eq!(sorted.attributes.len(), 3);
+        assert_eq!(sorted.attributes[0].key.as_str(), "alpha");
+        assert_eq!(sorted.attributes[1].key.as_str(), "beta");
+        assert_eq!(sorted.attributes[2].key.as_str(), "zebra");
+
+        // Verify hash is computed
+        assert_ne!(sorted.hash, 0);
+    }
+
+    #[test]
+    fn test_sorted_attributes_stable_hash() {
+        // Create same attributes in different orders
+        let attrs1 = [
+            KeyValue::new("key1", "value1"),
+            KeyValue::new("key2", "value2"),
+            KeyValue::new("key3", "value3"),
+        ];
+
+        let attrs2 = [
+            KeyValue::new("key3", "value3"),
+            KeyValue::new("key1", "value1"),
+            KeyValue::new("key2", "value2"),
+        ];
+
+        let sorted1 = sorted_attributes(attrs1.iter());
+        let sorted2 = sorted_attributes(attrs2.iter());
+
+        // Same attributes in different order should produce same hash
+        assert_eq!(sorted1.hash, sorted2.hash);
+    }
+
+    #[test]
+    fn test_sorted_attributes_different_hash() {
+        // Create different attributes
+        let attrs1 = [
+            KeyValue::new("key1", "value1"),
+            KeyValue::new("key2", "value2"),
+        ];
+
+        let attrs2 = [
+            KeyValue::new("key1", "value1"),
+            KeyValue::new("key2", "different"),
+        ];
+
+        let sorted1 = sorted_attributes(attrs1.iter());
+        let sorted2 = sorted_attributes(attrs2.iter());
+
+        // Different attributes should produce different hash
+        assert_ne!(sorted1.hash, sorted2.hash);
+    }
+
+    #[test]
+    fn test_sorted_attributes_empty() {
+        let attrs: Vec<KeyValue> = vec![];
+        let sorted = sorted_attributes(attrs.iter());
+
+        assert_eq!(sorted.attributes.len(), 0);
+        // Empty attributes should still produce a hash (even if it's the initial hash
+        // value)
+        let _ = sorted.hash;
     }
 }
