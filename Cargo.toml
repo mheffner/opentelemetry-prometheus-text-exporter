@@ -20,12 +20,14 @@ categories = ["development-tools::debugging", "development-tools::profiling"]
 [dependencies]
 
 [dependencies.opentelemetry]
-version = "0.30.0"
+git = "https://github.com/open-telemetry/opentelemetry-rust"
+rev = "0948c61"
 default-features = false
 features = ["metrics"]
 
 [dependencies.opentelemetry_sdk]
-version = "0.30.0"
+git = "https://github.com/open-telemetry/opentelemetry-rust"
+rev = "0948c61"
 default-features = false
 features = ["metrics", "experimental_metrics_custom_reader"]
 
