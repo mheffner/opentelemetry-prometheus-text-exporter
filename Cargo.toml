@@ -21,13 +21,13 @@ categories = ["development-tools::debugging", "development-tools::profiling"]
 
 [dependencies.opentelemetry]
 git = "https://github.com/open-telemetry/opentelemetry-rust"
-rev = "0948c61"
+rev = "284a37d9"
 default-features = false
 features = ["metrics"]
 
 [dependencies.opentelemetry_sdk]
 git = "https://github.com/open-telemetry/opentelemetry-rust"
-rev = "0948c61"
+rev = "284a37d9"
 default-features = false
 features = ["metrics", "experimental_metrics_custom_reader"]
 
